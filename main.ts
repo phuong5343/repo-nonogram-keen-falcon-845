@@ -33,14 +33,49 @@ export type LineResult = {
   fillCount: Int32Array; // placements where the cell is filled, capped at CAP
 };
 
+// ---- reusable DP scratch (solveLine is never re-entrant, so one set of
+// buffers serves every call; this removes ~10 typed-array allocations per
+// line solve, the dominant cost at this size) ----
+let bufBadF = new Int32Array(0);
+let bufBadE = new Int32Array(0);
+let bufPre = new Uint8Array(0);
+let bufSuf = new Uint8Array(0);
+let bufCntPre = new Int32Array(0);
+let bufCntSuf = new Int32Array(0);
+let bufForced = new Int8Array(0);
+let bufFill = new Int32Array(0);
+let bufDiff = new Int32Array(0);
+function ensureBuffers(n: number, m: number): void {
+  const cells = (m + 1) * (n + 1);
+  if (bufPre.length < cells) {
+    const size = cells * 2;
+    bufPre = new Uint8Array(size);
+    bufSuf = new Uint8Array(size);
+    bufCntPre = new Int32Array(size);
+    bufCntSuf = new Int32Array(size);
+  }
+  if (bufBadF.length < n + 1) {
+    bufBadF = new Int32Array((n + 1) * 2);
+    bufBadE = new Int32Array((n + 1) * 2);
+  }
+  if (bufForced.length < n) {
+    bufForced = new Int8Array(n * 2);
+    bufFill = new Int32Array(n * 2);
+    bufDiff = new Int32Array(n * 2 + 1);
+  }
+}
+
 // Exact solve of one line of length n with the given clues and known cells.
 // Returns null when no placement is consistent with the known cells.
+// NOTE: the returned forced/fillCount arrays are shared scratch: consume
+// them before the next solveLine call.
 function solveLine(n: number, clues: number[], known: Int8Array): LineResult | null {
   const m = clues.length;
   charge(n * (m + 1));
+  ensureBuffers(n, m);
   const W = n + 1;
-  const badF = new Int32Array(W);
-  const badE = new Int32Array(W);
+  const badF = bufBadF;
+  const badE = bufBadE;
   for (let i = 0; i < n; i++) {
     badF[i + 1] = badF[i] + (known[i] === 0 ? 1 : 0);
     badE[i + 1] = badE[i] + (known[i] === 1 ? 1 : 0);
@@ -48,10 +83,10 @@ function solveLine(n: number, clues: number[], known: Int8Array): LineResult | n
   const canFill = (a: number, b: number): boolean => badF[b] - badF[a] === 0;
   const canEmpty = (a: number, b: number): boolean => badE[b] - badE[a] === 0;
 
-  const pre = new Uint8Array((m + 1) * W);
-  const suf = new Uint8Array((m + 1) * W);
-  const cntPre = new Int32Array((m + 1) * W);
-  const cntSuf = new Int32Array((m + 1) * W);
+  const pre = bufPre;
+  const suf = bufSuf;
+  const cntPre = bufCntPre;
+  const cntSuf = bufCntSuf;
   for (let i = 0; i <= n; i++) {
     const e0 = canEmpty(0, i) ? 1 : 0;
     pre[i] = e0;
@@ -104,11 +139,12 @@ function solveLine(n: number, clues: number[], known: Int8Array): LineResult | n
   }
   if (!pre[m * W + n]) return null;
 
-  const forced = new Int8Array(n);
-  const fillCount = new Int32Array(n);
+  const forced = bufForced;
+  const fillCount = bufFill;
   // Difference array: for every valid block placement (b, s), add its
   // placement multiplicity to every cell it covers.
-  const diff = new Int32Array(n + 1);
+  const diff = bufDiff;
+  diff.fill(0, 0, n + 1);
   for (let b = 0; b < m; b++) {
     const L = clues[b]!;
     for (let s = 0; s + L <= n; s++) {
@@ -177,16 +213,34 @@ function makeCtx(W: number, H: number, rows: number[][], cols: number[][]): Ctx 
 
 // Propagate line solving to a fixpoint. Returns 0 ok, 1 contradiction.
 // Throws BUDGET when the step budget is exhausted.
-function propagate(ctx: Ctx, grid: Int8Array): number {
+// seeds: line ids to start dirty (null = every line). A grid that is already
+// at a fixpoint only needs the lines touching a changed cell re-solved, so
+// search/probe children start from just their changed row and column: this
+// is what makes deep search affordable, since a full re-solve per node costs
+// ~one whole pass over every line.
+function propagate(ctx: Ctx, grid: Int8Array, seeds: number[] | null): number {
   const { W, H } = ctx;
   const total = H + W;
   const dirty = new Uint8Array(total);
-  const queue = new Int32Array(total * 2 + 16);
+  // Each cell is set at most once and each setting enqueues at most one
+  // perpendicular line, so area + total slots always suffice. (An undersized
+  // typed-array queue silently drops writes and reads undefined past its
+  // end, which crashed solveLine on an undefined clue list.)
+  const queue = new Int32Array(W * H + total + 16);
   let qh = 0;
   let qt = 0;
-  for (let i = 0; i < total; i++) {
-    dirty[i] = 1;
-    queue[qt++] = i;
+  if (seeds === null) {
+    for (let i = 0; i < total; i++) {
+      dirty[i] = 1;
+      queue[qt++] = i;
+    }
+  } else {
+    for (const id of seeds) {
+      if (!dirty[id]) {
+        dirty[id] = 1;
+        queue[qt++] = id;
+      }
+    }
   }
   while (qh < qt) {
     const id = queue[qh++]!;
@@ -291,27 +345,58 @@ function chooseCell(ctx: Ctx, grid: Int8Array): { idx: number; fillFirst: boolea
       bestFillFirst = ratio >= 0.5;
     }
   }
-  if (bestIdx < 0) return null;
+  if (bestIdx < 0) {
+    // The chosen line held no unknown cell (its per-line metadata was
+    // stale after a backtrack restore). Fall back to the first unknown cell
+    // in row-major order rather than wrongly giving up the search.
+    for (let i = 0; i < grid.length; i++) {
+      if (grid[i] === -1) return { idx: i, fillFirst: true };
+    }
+    return null;
+  }
   return { idx: bestIdx, fillFirst: bestFillFirst };
 }
 
 // Failed-literal probing: try both values of one cell with a bounded
-// propagation; a contradiction forces the other value. Returns true when a
-// cell was forced (caller restarts the scan), false when a full pass found
-// nothing. Throws BUDGET when the puzzle budget is exhausted.
+// propagation; a contradiction forces the other value. One pass scans every
+// unknown cell once (most constrained lines first) and forces every cell it
+// can, instead of stopping at the first hit: restarting the scan after each
+// single forced cell re-probes hundreds of hopeless cells per hit. Returns
+// the number of cells forced. Throws BUDGET when the puzzle budget is
+// exhausted.
 const PROBE_CAP = 300000; // max DP units spent inside one probe
 
-function probePass(ctx: Ctx, grid: Int8Array): boolean {
+function probePass(ctx: Ctx, grid: Int8Array): number {
+  // Unknown cells, most constrained first: a cell whose row or column has
+  // few placements is the likeliest to be forced by a failed literal.
+  const cells: number[] = [];
+  for (let idx = 0; idx < grid.length; idx++) if (grid[idx] === -1) cells.push(idx);
+  cells.sort((a, b) => {
+    const ka = Math.min(
+      ctx.placements[Math.floor(a / ctx.W)]!,
+      ctx.placements[ctx.H + (a % ctx.W)]!,
+    );
+    const kb = Math.min(
+      ctx.placements[Math.floor(b / ctx.W)]!,
+      ctx.placements[ctx.H + (b % ctx.W)]!,
+    );
+    return ka - kb || a - b;
+  });
   const savedLimit = stepLimit;
-  for (let idx = 0; idx < grid.length; idx++) {
-    if (grid[idx] !== -1) continue;
+  const savedPlacements = ctx.placements.slice();
+  const savedUnknown = ctx.lineUnknown.slice();
+  let forcedCount = 0;
+  for (const idx of cells) {
+    if (grid[idx] !== -1) continue; // forced by an earlier probe this pass
+    const r = Math.floor(idx / ctx.W);
+    const c = idx % ctx.W;
     let forced = -1;
     for (const v of [1, 0]) {
       const trial = grid.slice();
       trial[idx] = v;
       stepLimit = steps + PROBE_CAP;
       try {
-        const st = propagate(ctx, trial);
+        const st = propagate(ctx, trial, [r, ctx.H + c]);
         if (st === 1) {
           forced = 1 - v;
           break;
@@ -323,31 +408,58 @@ function probePass(ctx: Ctx, grid: Int8Array): boolean {
         continue;
       } finally {
         stepLimit = savedLimit;
+        // A trial must not leave its line metadata behind: the main grid
+        // never changed, so the parent's per-line state stays authoritative.
+        ctx.placements.set(savedPlacements);
+        ctx.lineUnknown.set(savedUnknown);
       }
       stepLimit = savedLimit;
     }
     if (forced !== -1) {
       grid[idx] = forced;
-      if (propagate(ctx, grid) === 1) return false; // should not happen
-      return true;
+      if (propagate(ctx, grid, [r, ctx.H + c]) === 1) return forcedCount; // should not happen
+      forcedCount++;
+      // The main grid changed: later trials must restore to this metadata.
+      savedPlacements.set(ctx.placements);
+      savedUnknown.set(ctx.lineUnknown);
     }
   }
-  return false;
+  return forcedCount;
 }
 
-// Depth-first search with propagation at every node.
+// Depth-first search with propagation at every node. The grid on entry is
+// already at a fixpoint; each child sets one cell and propagates only from
+// that cell's row and column, and the per-line metadata is restored on
+// backtrack so the parent's view stays exact.
 function search(ctx: Ctx, grid: Int8Array, depth: number): Int8Array | null {
-  if (propagate(ctx, grid) === 1) return null;
   if (countUnknown(grid) === 0) return grid;
-  if (depth > 400) return null;
+  if (depth > 2000) return null;
   const choice = chooseCell(ctx, grid);
   if (choice === null) return null;
+  const r = Math.floor(choice.idx / ctx.W);
+  const c = choice.idx % ctx.W;
   const order = choice.fillFirst ? [1, 0] : [0, 1];
+  const savedPlacements = ctx.placements.slice();
+  const savedUnknown = ctx.lineUnknown.slice();
   for (const v of order) {
     const next = grid.slice();
     next[choice.idx] = v;
+    let st = 0;
+    try {
+      st = propagate(ctx, next, [r, ctx.H + c]);
+    } catch (e) {
+      if (e !== BUDGET) throw e;
+      return null;
+    }
+    if (st === 1) {
+      ctx.placements.set(savedPlacements);
+      ctx.lineUnknown.set(savedUnknown);
+      continue;
+    }
     const solved = search(ctx, next, depth + 1);
     if (solved !== null) return solved;
+    ctx.placements.set(savedPlacements);
+    ctx.lineUnknown.set(savedUnknown);
     if (budgetLeft < 0) return null;
   }
   return null;
@@ -378,35 +490,34 @@ function parsePuzzle(id: string, text: string): Puzzle {
 }
 
 // Solve one puzzle. Returns the best grid found (-1 cells rendered as '.').
-// Work caps are deterministic functions of the grid area.
+// Work caps are deterministic functions of the grid area, per size class:
+// small grids solve by search almost immediately; the 40-50 class needs
+// real probing/search work; the 60-70 class gets a bounded lottery ticket.
 function solvePuzzle(p: Puzzle, globalLeft: () => number): Int8Array {
   const area = p.W * p.H;
-  // Per-puzzle cap: grows with area, floored so small puzzles still get a
-  // real search, capped so one puzzle cannot eat the whole set budget.
-  const cap = Math.min(Math.max(area * 9000, 4000000), 60000000);
+  const cap =
+    area < 1000 ? 5000000 : area < 2500 ? 130000000 : 40000000;
   const myCap = Math.min(cap, globalLeft());
   const ctx = makeCtx(p.W, p.H, p.rows, p.cols);
   const grid = new Int8Array(area).fill(-1);
   const startSteps = steps;
   budgetLeft = myCap;
   try {
-    if (propagate(ctx, grid) === 1) return grid;
+    if (propagate(ctx, grid, null) === 1) return grid;
     if (countUnknown(grid) === 0) return grid;
     // Probe in passes until a pass forces nothing. Each pass is bounded by
-    // the puzzle budget, so this always terminates.
+    // the puzzle budget, so this always terminates. probePass propagates
+    // after every forced cell itself, so no extra pass is needed here.
     while (countUnknown(grid) > 0) {
-      let progressed = false;
+      let forced = 0;
       try {
-        progressed = probePass(ctx, grid);
+        forced = probePass(ctx, grid);
       } catch (e) {
         if (e !== BUDGET) throw e;
         break;
       }
-      if (!progressed) break;
-      if (propagate(ctx, grid) === 1) break;
+      if (forced === 0) break;
       if (countUnknown(grid) === 0) return grid;
-      // A probe pass that forced cells may have made plain propagation
-      // productive again; loop and probe once more.
     }
     if (countUnknown(grid) === 0) return grid;
     const solved = search(ctx, grid, 0);
@@ -433,7 +544,9 @@ function main(): void {
   puzzles.sort((a, b) => a.W * a.H - b.W * b.H || (a.id < b.id ? -1 : 1));
 
   // Total deterministic work budget for the whole set, in DP units.
-  const TOTAL = 240000000;
+  // Sized from the per-class caps above: 4 small + 2 medium + 4 large.
+  // Worst case ~19 s at local speed, well inside the 60 s wall.
+  const TOTAL = 440000000;
   let spent = 0;
   const globalLeft = (): number => TOTAL - spent;
 
